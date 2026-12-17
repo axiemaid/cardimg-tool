@@ -196,11 +196,39 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/cardset' && req.method === 'POST') {
     const body = await readBody(req)
     const txids = (body.txids || []).filter(Boolean)
+    const cardName = body.card || ''
+    const version = body.version || ''
     if (txids.length < 2) return json(res, { ok: false, error: 'Need at least 2 txids' })
     try {
       const spentOutpoints = new Set()
       const result = await bindCardSet(txids, spentOutpoints)
       cardsetTxid = result.txid
+
+      // Auto-append to ledger
+      const LEDGER_PATH = path.join(process.env.HOME, '.openclaw/c20-scans/ledger.json')
+      try {
+        let ledger = []
+        if (fs.existsSync(LEDGER_PATH)) {
+          ledger = JSON.parse(fs.readFileSync(LEDGER_PATH, 'utf8'))
+        }
+        const members = txids.map((txid, i) => ({
+          role: i === 0 ? 'front' : i === 1 ? 'back' : 'sup-' + (i - 1),
+          txid
+        }))
+        ledger.push({
+          card: cardName,
+          version: version,
+          cardset_txid: result.txid,
+          members,
+          fee: result.fee,
+          created_at: new Date().toISOString()
+        })
+        fs.writeFileSync(LEDGER_PATH, JSON.stringify(ledger, null, 2) + '\n')
+        console.log('[ledger] Appended to', LEDGER_PATH)
+      } catch (e) {
+        console.error('[ledger] Failed to write:', e.message)
+      }
+
       return json(res, { ok: true, txid: result.txid, fee: result.fee, count: txids.length })
     } catch (e) {
       return json(res, { ok: false, error: e.message })
@@ -300,6 +328,11 @@ function HTML() {
   <div class="subtitle">Add txids or files for each card side, then create CARDSET<br>Image processing: JPEG q90, max 2500px (PIL)</div>
 
   <div class="rows" id="rows"></div>
+
+  <div style="margin:10px 0;display:flex;gap:10px;align-items:center;">
+    <label>Card: <input id="card-name" placeholder="c20" style="width:80px;padding:4px 8px;background:#222;color:#eee;border:1px solid #444;border-radius:4px;"></label>
+    <label>Version: <input id="card-version" placeholder="1" style="width:50px;padding:4px 8px;background:#222;color:#eee;border:1px solid #444;border-radius:4px;"></label>
+  </div>
 
   <button class="add-more" onclick="addRow()">+ Add another field</button>
 
@@ -453,7 +486,11 @@ async function buildCardset() {
   // Now create CARDSET
   showResult('Creating CARDSET with ' + txids.length + ' txids...', 'info');
   try {
-    const r = await api('/cardset', { txids });
+    const r = await api('/cardset', { 
+      txids,
+      card: document.getElementById('card-name').value.trim(),
+      version: document.getElementById('card-version').value.trim()
+    });
     if (r.ok) {
       let msg = '<b>CARDSET created!</b><br><br>';
       msg += 'TXID: <a href="https://whatsonchain.com/tx/' + r.txid + '" target="_blank">' + r.txid + '</a><br>';
