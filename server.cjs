@@ -345,7 +345,7 @@ function HTML() {
 <body>
 <div class="container">
   <h1>CARDSET Builder</h1>
-  <div class="subtitle">Add txids or files for each card side, then create CARDSET<br>Image processing: JPEG q90, max 2500px (PIL)</div>
+  <div class="subtitle">Add txids or files for each card side, then create CARDSET<br>Image processing: JPEG q90, full resolution (PIL)</div>
 
   <div class="rows" id="rows"></div>
 
