@@ -15,9 +15,21 @@ const crypto = require('crypto')
 const HOME = process.env.HOME || '/root'
 const PORT = 3090
 const WALLET = path.join(HOME, '.openclaw', 'cardimg-explorer-wallet.json')
+const SPENT_OUTPOINTS_PATH = path.join(HOME, '.openclaw', 'cardimg-tool', 'spent-outpoints.json')
 
 let protocolPrefix = 'CARDIMG'
 let cardsetTxid = null
+
+// --- Persistent spent-outpoints (survives across requests) ---
+const spentOutpoints = new Set()
+try {
+  const saved = JSON.parse(fs.readFileSync(SPENT_OUTPOINTS_PATH, 'utf8'))
+  if (Array.isArray(saved)) saved.forEach(o => spentOutpoints.add(o))
+} catch {}
+
+function saveSpentOutpoints() {
+  try { fs.writeFileSync(SPENT_OUTPOINTS_PATH, JSON.stringify([...spentOutpoints])) } catch {}
+}
 
 function sha256(buf) { return crypto.createHash('sha256').update(buf).digest('hex') }
 
@@ -49,11 +61,13 @@ async function uploadFile(filePath, prefix, spentOutpoints) {
 
   function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
   async function fetchRetry(url, opts = {}) {
-    for (let i = 0; i <= 3; i++) {
+    for (let i = 0; i <= 5; i++) {
       const res = await fetch(url, opts)
       if (res.ok) return res
-      if (res.status !== 429 || i === 3) return res
-      await sleep(Math.pow(2, i) * 1000)
+      if (res.status !== 429 || i === 5) return res
+      const wait = Math.pow(2, i) * 1000 + Math.random() * 500
+      console.log(`WoC ${res.status}, retrying in ${Math.round(wait)}ms (attempt ${i+1}/5)...`)
+      await sleep(wait)
     }
     return fetch(url, opts)
   }
@@ -145,26 +159,31 @@ const server = http.createServer(async (req, res) => {
       const imageBuf = Buffer.from(body.data, 'base64')
       fs.writeFileSync(rawPath, imageBuf)
 
-      // Convert to JPEG q90, resize max 2500px — preserves scan detail at reasonable size
-      const MAX_DIM = 2500
+      // Convert to JPEG q90, no resize — full scan resolution preserved
       const QUALITY = 90
 
-      // Check if source is already a small JPEG — if so, don't re-encode
+      // Check if source is already a JPEG — if so, use as-is
       const isAlreadyJpeg = /^\xff\xd8\xff/.test(imageBuf)
       const srcKB = imageBuf.length / 1024
 
-      if (isAlreadyJpeg && srcKB < 500) {
-        // Already a reasonably-sized JPEG — use as-is
+      if (isAlreadyJpeg) {
+        // Already JPEG — use as-is
         fs.renameSync(rawPath, jpgPath)
-        console.log('[upload] ' + name + ': ' + srcKB.toFixed(0) + 'KB (already optimized, no re-encode)')
+        console.log('[upload] ' + name + ': ' + srcKB.toFixed(0) + 'KB (already JPEG, no re-encode)')
       } else {
-        // Re-encode to JPEG q90 via PIL, resize max 2500px (sips doesn't respect quality param)
+        // Re-encode to JPEG q90 via PIL, no resize
+        const helperScript = path.join(tmpDir, 'cardimg-tool-encode-' + ts + '.py')
+        fs.writeFileSync(helperScript, [
+          'from PIL import Image',
+          `img = Image.open(${JSON.stringify(rawPath)}).convert('RGB')`,
+          `img.save(${JSON.stringify(jpgPath)}, quality=${QUALITY})`,
+        ].join('\n'))
         try {
-          execSync('python3 -c "from PIL import Image; img = Image.open(' + JSON.stringify(rawPath) + ').convert(\'RGB\'); img.thumbnail((' + MAX_DIM + ',' + MAX_DIM + '), Image.LANCZOS); img.save(' + JSON.stringify(jpgPath) + ', quality=' + QUALITY + ')"', { timeout: 30000 })
+          execSync(`python3 ${JSON.stringify(helperScript)}`, { timeout: 30000 })
         } catch (e) {
           // PIL failed — try sips as fallback
           try {
-            execSync('sips -s format jpeg -s formatOptions ' + QUALITY + ' --resampleHeightWidthMax ' + MAX_DIM + ' ' + JSON.stringify(rawPath) + ' --out ' + JSON.stringify(jpgPath), { timeout: 30000 })
+            execSync('sips -s format jpeg -s formatOptions ' + QUALITY + ' ' + JSON.stringify(rawPath) + ' --out ' + JSON.stringify(jpgPath), { timeout: 30000 })
           } catch (e2) {
             // Both failed — use raw file as-is
             fs.renameSync(rawPath, jpgPath)
@@ -172,16 +191,17 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Clean up raw file
+      // Clean up raw file and helper script
       try { fs.unlinkSync(rawPath) } catch {}
+      try { fs.unlinkSync(path.join(os.tmpdir(), 'cardimg-tool-encode-' + ts + '.py')) } catch {}
 
       const jpgBuf = fs.readFileSync(jpgPath)
       const origKB = (imageBuf.length / 1024).toFixed(0)
       const jpgKB = (jpgBuf.length / 1024).toFixed(0)
-      console.log('[upload] ' + name + ': ' + origKB + 'KB -> ' + jpgKB + 'KB JPEG q' + QUALITY + ' max' + MAX_DIM + 'px')
+      console.log('[upload] ' + name + ': ' + origKB + 'KB -> ' + jpgKB + 'KB JPEG q' + QUALITY + ' (full res)')
 
-      const spentOutpoints = new Set()
       const result = await uploadFile(jpgPath, prefix, spentOutpoints)
+      saveSpentOutpoints()
 
       // Clean up
       try { fs.unlinkSync(jpgPath) } catch {}
@@ -200,8 +220,8 @@ const server = http.createServer(async (req, res) => {
     const version = body.version || ''
     if (txids.length < 2) return json(res, { ok: false, error: 'Need at least 2 txids' })
     try {
-      const spentOutpoints = new Set()
       const result = await bindCardSet(txids, spentOutpoints)
+      saveSpentOutpoints()
       cardsetTxid = result.txid
 
       // Auto-append to ledger
